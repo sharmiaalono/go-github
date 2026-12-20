@@ -86,3 +86,34 @@ func TestListOptionsQueryOmitsZeroValues(t *testing.T) {
 		t.Fatalf("page only: got %q, want page=1", got)
 	}
 }
+
+func TestNextLinkPerPagePreferred(t *testing.T) {
+	r := responseWithLink(
+		`<https://api.github.com/x?page=5&per_page=100>; rel="last", ` +
+			`<https://api.github.com/x?page=2&per_page=30>; rel="next"`)
+	if r.PerPage != 30 {
+		t.Fatalf("PerPage: got %d, want 30 from next link", r.PerPage)
+	}
+}
+
+func TestRelParameterSpacingAndMultipleValues(t *testing.T) {
+	r := responseWithLink(`<https://api.github.com/x?page=2&per_page=30>; rel = "next last"`)
+	if r.NextPage != 2 || r.LastPage != 2 || r.PerPage != 30 {
+		t.Fatalf("got next=%d last=%d perPage=%d, want 2/2/30", r.NextPage, r.LastPage, r.PerPage)
+	}
+}
+
+func TestCommaInsideLinkURL(t *testing.T) {
+	r := responseWithLink(
+		`<https://api.github.com/x?filter=a,b&page=2&per_page=30>; rel="next", ` +
+			`<https://api.github.com/x?page=5&per_page=30>; rel="last"`)
+	if r.NextPage != 2 || r.LastPage != 5 || r.PerPage != 30 {
+		t.Fatalf("got next=%d last=%d perPage=%d, want 2/5/30", r.NextPage, r.LastPage, r.PerPage)
+	}
+}
+
+func TestNegativeOptionsOmitted(t *testing.T) {
+	if got := (ListOptions{Page: -1, PerPage: -30}).Query().Encode(); got != "" {
+		t.Fatalf("negative options: got %q, want empty", got)
+	}
+}

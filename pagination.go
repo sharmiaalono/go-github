@@ -25,10 +25,10 @@ type ListOptions struct {
 // (mirroring `url:"...,omitempty"` struct-tag behavior).
 func (o ListOptions) Query() url.Values {
 	q := url.Values{}
-	if o.Page != 0 {
+	if o.Page > 0 {
 		q.Set("page", strconv.Itoa(o.Page))
 	}
-	if o.PerPage != 0 {
+	if o.PerPage > 0 {
 		q.Set("per_page", strconv.Itoa(o.PerPage))
 	}
 	return q
@@ -72,8 +72,13 @@ func (r *Response) populatePagination() {
 		return
 	}
 
+	// Prefer the per_page reported on the "next" link; fall back to the
+	// first valid per_page on any other link. This keeps the effective
+	// page size deterministic even if links ever disagree.
+	var fallbackPerPage int
+
 	for _, link := range r.Response.Header[http.CanonicalHeaderKey("Link")] {
-		for _, segment := range strings.Split(link, ",") {
+		for _, segment := range splitLinkHeader(link) {
 			parts := strings.Split(strings.TrimSpace(segment), ";")
 			if len(parts) < 2 {
 				continue
@@ -90,12 +95,16 @@ func (r *Response) populatePagination() {
 				continue
 			}
 
-			var rel string
+			var rels []string
 			for _, param := range parts[1:] {
-				param = strings.TrimSpace(param)
-				if strings.HasPrefix(param, "rel=") {
-					rel = strings.Trim(strings.TrimPrefix(param, "rel="), `"`)
+				key, value, found := strings.Cut(strings.TrimSpace(param), "=")
+				if !found || strings.TrimSpace(key) != "rel" {
+					continue
 				}
+				rels = strings.Fields(strings.Trim(strings.TrimSpace(value), `"`))
+			}
+			if len(rels) == 0 {
+				continue
 			}
 
 			pageStr := parsed.Query().Get("page")
@@ -103,33 +112,46 @@ func (r *Response) populatePagination() {
 				continue
 			}
 			page, err := strconv.Atoi(pageStr)
-			if err != nil {
+			if err != nil || page <= 0 {
 				continue
 			}
 
-			// Capture the server-established page size from any link so it
-			// can be carried forward into subsequent requests.
+			perPage := 0
 			if perPageStr := parsed.Query().Get("per_page"); perPageStr != "" {
-				if perPage, err := strconv.Atoi(perPageStr); err == nil && perPage > 0 {
-					r.PerPage = perPage
+				if pp, err := strconv.Atoi(perPageStr); err == nil && pp > 0 {
+					perPage = pp
 				}
 			}
 
-			switch rel {
-			case "next":
-				r.NextPage = page
-				r.NextPageURL = urlStr
-			case "prev":
-				r.PrevPage = page
-				r.PrevPageURL = urlStr
-			case "first":
-				r.FirstPage = page
-				r.FirstPageURL = urlStr
-			case "last":
-				r.LastPage = page
-				r.LastPageURL = urlStr
+			for _, rel := range rels {
+				switch rel {
+				case "next":
+					r.NextPage = page
+					r.NextPageURL = urlStr
+					if perPage > 0 {
+						r.PerPage = perPage
+					}
+				case "prev":
+					r.PrevPage = page
+					r.PrevPageURL = urlStr
+				case "first":
+					r.FirstPage = page
+					r.FirstPageURL = urlStr
+				case "last":
+					r.LastPage = page
+					r.LastPageURL = urlStr
+				default:
+					continue
+				}
+				if perPage > 0 && fallbackPerPage == 0 {
+					fallbackPerPage = perPage
+				}
 			}
 		}
+	}
+
+	if r.PerPage == 0 {
+		r.PerPage = fallbackPerPage
 	}
 }
 
@@ -143,4 +165,35 @@ func (r *Response) NextListOptions() (ListOptions, bool) {
 		return ListOptions{}, false
 	}
 	return ListOptions{Page: r.NextPage, PerPage: r.PerPage}, true
+}
+
+// splitLinkHeader splits a Link header into its comma-separated link
+// segments, ignoring commas inside <...> URLs or quoted strings.
+func splitLinkHeader(header string) []string {
+	var segments []string
+	var current strings.Builder
+	inAngle := false
+	inQuotes := false
+	for _, ch := range header {
+		switch {
+		case ch == '"' && !inAngle:
+			inQuotes = !inQuotes
+			current.WriteRune(ch)
+		case ch == '<' && !inQuotes:
+			inAngle = true
+			current.WriteRune(ch)
+		case ch == '>' && !inQuotes:
+			inAngle = false
+			current.WriteRune(ch)
+		case ch == ',' && !inAngle && !inQuotes:
+			segments = append(segments, current.String())
+			current.Reset()
+		default:
+			current.WriteRune(ch)
+		}
+	}
+	if tail := strings.TrimSpace(current.String()); tail != "" {
+		segments = append(segments, tail)
+	}
+	return segments
 }
